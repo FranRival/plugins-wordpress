@@ -2,7 +2,7 @@
 /**
  * Plugin Name: HTML Bulk Importer
  * Description: Importa herramientas HTML autocontenidas como entradas nativas de WordPress.
- * Version: 1.0.0
+ * Version: 1.1.0
  * Requires at least: 6.0
  * Requires PHP: 7.4
  */
@@ -11,16 +11,21 @@ if (!defined('ABSPATH')) exit;
 
 final class HBI_HTML_Bulk_Importer {
     const OPT_DIR = 'hbi_source_directory';
-    const META_SOURCE = '_hbi_source_path';
+    const OPT_H1 = 'hbi_strip_h1';
+    const META_SOURCE = '_hbi_source_path';   // ahora: categoria/slug (sin lote)
     const META_HASH = '_hbi_source_hash';
     const META_CSS = '_hbi_css';
     const META_JS = '_hbi_js';
+    const META_DESC = '_hbi_meta_description';
+    const META_CANON = '_hbi_original_canonical';
 
     public function __construct() {
         add_action('admin_menu', array($this, 'menu'));
         add_action('admin_post_hbi_save', array($this, 'save'));
+        add_action('admin_post_hbi_mkdir', array($this, 'mkdir_action'));
         add_action('admin_post_hbi_scan', array($this, 'scan'));
         add_action('admin_post_hbi_import', array($this, 'import'));
+        add_action('wp_head', array($this, 'output_meta'), 1);
         add_action('wp_head', array($this, 'output_css'), 99);
         add_action('wp_footer', array($this, 'output_js'), 99);
     }
@@ -65,7 +70,13 @@ final class HBI_HTML_Bulk_Importer {
         ?>
         <div class="wrap">
         <h1>HTML Bulk Importer</h1>
-        <p>Importa archivos con estructura <code>lote/categoría/slug/index.html</code> como entradas normales de WordPress.</p>
+        <p><strong>Este plugin no sube archivos desde tu computadora.</strong> Lee carpetas que ya estén dentro de tu hosting y las convierte en entradas de WordPress.</p>
+        <ol>
+            <li>Sube tus carpetas al hosting (con el Administrador de archivos o FTP) a la carpeta indicada en el paso 1.</li>
+            <li>Pulsa <em>Escanear archivos</em> (paso 2) para ver qué encontró.</li>
+            <li>Marca las herramientas y pulsa <em>Importar seleccionados</em> (paso 3).</li>
+        </ol>
+        <p>Estructura esperada: <code>categoría/slug/index.html</code> (o con una carpeta de lote delante). El nombre de la carpeta de categoría será la categoría y el de la carpeta del slug será la URL de la entrada.</p>
         <?php if (!empty($_GET['hbi_msg'])): ?>
             <div class="notice notice-info is-dismissible"><p><?php echo esc_html(sanitize_text_field(wp_unslash($_GET['hbi_msg']))); ?></p></div>
         <?php endif; ?>
@@ -73,15 +84,32 @@ final class HBI_HTML_Bulk_Importer {
             <div class="notice notice-error"><p>El usuario necesita la capacidad <code>unfiltered_html</code> para evitar que WordPress elimine código activo. En Multisite puede requerirse Super Admin.</p></div>
         <?php endif; ?>
 
-        <h2>1. Directorio de origen</h2>
+        <h2>1. Carpeta del servidor donde están tus HTML</h2>
         <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
             <?php wp_nonce_field('hbi_save'); ?><input type="hidden" name="action" value="hbi_save">
             <input class="large-text code" name="source_dir" value="<?php echo esc_attr($this->dir()); ?>">
-            <p class="description">Ejemplo: <code>/home/USUARIO/html-importer/incoming</code>. Recomendado fuera de public_html.</p>
-            <?php submit_button('Guardar directorio'); ?>
+            <p class="description">Es la ruta de una carpeta <strong>dentro de tu hosting</strong> (no de tu computadora). Aquí es donde debes subir tus carpetas de herramientas. Puedes apuntar a la carpeta del lote o a la que la contiene. Debe estar fuera de <code>public_html</code> para que nadie pueda abrir esos archivos desde el navegador.</p>
+            <p class="description">Tu WordPress está instalado en: <code><?php echo esc_html(untrailingslashit(ABSPATH)); ?></code><br>
+            Ruta sugerida (junto a esa carpeta, no dentro): <code><?php echo esc_html(trailingslashit(dirname(untrailingslashit(ABSPATH))) . 'html-importer/incoming'); ?></code></p>
+            <?php $chk = $this->root(); ?>
+            <?php if (is_wp_error($chk)): ?>
+                <p style="color:#b32d2e"><strong>✘ Problema con esta carpeta:</strong> <?php echo esc_html($chk->get_error_message()); ?></p>
+            <?php else: ?>
+                <p style="color:#1a7f37"><strong>✔ La carpeta existe y PHP puede leerla.</strong></p>
+            <?php endif; ?>
+            <p><label><input type="checkbox" name="strip_h1" value="1" <?php checked((int) get_option(self::OPT_H1, 0), 1); ?>> Quitar el primer &lt;h1&gt; del HTML (el tema ya muestra el título de la entrada)</label></p>
+            <?php submit_button('Guardar'); ?>
         </form>
+        <?php if (is_wp_error($this->root()) && !is_dir($this->dir())): ?>
+        <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+            <?php wp_nonce_field('hbi_mkdir'); ?><input type="hidden" name="action" value="hbi_mkdir">
+            <p class="description">¿La carpeta no existe? Primero guarda la ruta de arriba y luego pulsa este botón para crearla automáticamente.</p>
+            <?php submit_button('Crear esta carpeta en el servidor', 'secondary'); ?>
+        </form>
+        <?php endif; ?>
 
         <hr><h2>2. Escanear</h2>
+        <p class="description">Busca los <code>index.html</code> dentro de la carpeta anterior. No importa nada todavía: solo te muestra la lista.</p>
         <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
             <?php wp_nonce_field('hbi_scan'); ?><input type="hidden" name="action" value="hbi_scan">
             <?php submit_button('Escanear archivos', 'primary'); ?>
@@ -89,7 +117,7 @@ final class HBI_HTML_Bulk_Importer {
 
         <?php if (is_array($scan)): ?>
             <hr><h2>3. Archivos encontrados: <?php echo count($scan); ?></h2>
-            <?php if (!$scan): ?><p>No se encontraron archivos con la estructura esperada.</p><?php else: ?>
+            <?php if (!$scan): ?><p>No se encontraron archivos. Se necesita al menos <code>categoría/slug/index.html</code> dentro del directorio.</p><?php else: ?>
             <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
                 <?php wp_nonce_field('hbi_import'); ?><input type="hidden" name="action" value="hbi_import">
                 <p><button type="button" class="button" onclick="document.querySelectorAll('.hbi-check').forEach(e=>e.checked=true)">Seleccionar todos</button>
@@ -97,7 +125,7 @@ final class HBI_HTML_Bulk_Importer {
                 <table class="widefat striped"><thead><tr><th></th><th>Título / archivo</th><th>Categoría</th><th>Estado</th><th>Tamaño</th></tr></thead><tbody>
                 <?php foreach ($scan as $i => $item): ?>
                     <tr>
-                    <td><input class="hbi-check" type="checkbox" name="selected[]" value="<?php echo (int)$i; ?>" <?php checked(empty($item['existing_id'])); ?>></td>
+                    <td><input class="hbi-check" type="checkbox" name="selected[]" value="<?php echo (int)$i; ?>" <?php checked(empty($item['existing_id']) && empty($item['error'])); ?>></td>
                     <td><strong><?php echo esc_html($item['title']); ?></strong><br><code><?php echo esc_html($item['tool_slug']); ?></code><br><small><?php echo esc_html($item['relative']); ?></small></td>
                     <td><?php echo esc_html($item['category']); ?></td>
                     <td><?php echo esc_html($item['error'] ?: ($item['existing_id'] ? ($item['changed'] ? 'Ya importada; archivo modificado' : 'Ya importada') : 'Nueva')); ?></td>
@@ -126,7 +154,9 @@ final class HBI_HTML_Bulk_Importer {
         <?php endif; ?>
         <hr><h2>Notas</h2><ul>
         <li>Importa únicamente HTML propio y confiable: JavaScript se ejecutará para los visitantes.</li>
-        <li>Esta versión conserva CSS y JS integrados. No copia imágenes, CSS ni JS externos referenciados por URL.</li>
+        <li>Solo se importa el contenido del &lt;body&gt;. Del &lt;head&gt; se conserva el título (título de la entrada), la meta description (extracto y SEO) y los &lt;style&gt;/&lt;script&gt;. El canonical se compara con el permalink real y se avisa si no coincide.</li>
+        <li>Los &lt;link rel="stylesheet"&gt; y fuentes externas del head no se copian. Los &lt;script src&gt; dentro del body sí se conservan.</li>
+        <li>Se evita duplicar: la identidad de cada herramienta es <code>categoría/slug</code>, sin importar el lote.</li>
         <li>El tema debe ejecutar <code>wp_head()</code> y <code>wp_footer()</code>.</li>
         <li>Haz una copia de seguridad antes de importar en producción.</li>
         </ul></div>
@@ -139,7 +169,22 @@ final class HBI_HTML_Bulk_Importer {
         $dir = isset($_POST['source_dir']) ? trim(sanitize_text_field(wp_unslash($_POST['source_dir']))) : '';
         if (!$dir || substr($dir, 0, 1) !== '/') wp_die('La ruta debe ser absoluta.');
         update_option(self::OPT_DIR, untrailingslashit($dir), false);
-        $this->redirect('Directorio guardado.');
+        update_option(self::OPT_H1, !empty($_POST['strip_h1']) ? 1 : 0, false);
+        $this->redirect('Configuración guardada.');
+    }
+
+    public function mkdir_action() {
+        if (!current_user_can('manage_options')) wp_die('No autorizado');
+        check_admin_referer('hbi_mkdir');
+        $dir = $this->dir();
+        if (!$dir || substr($dir, 0, 1) !== '/') wp_die('La ruta guardada no es válida.');
+        $wp = untrailingslashit(ABSPATH);
+        if (strpos(trailingslashit($dir), trailingslashit($wp)) === 0) {
+            wp_die('Por seguridad, la carpeta no puede estar dentro de la carpeta de WordPress.');
+        }
+        if (is_dir($dir)) $this->redirect('La carpeta ya existe: ' . $dir);
+        if (wp_mkdir_p($dir) && is_dir($dir)) $this->redirect('Carpeta creada: ' . $dir);
+        $this->redirect('No se pudo crear la carpeta. Créala a mano en el Administrador de archivos: ' . $dir);
     }
 
     private function parse($file) {
@@ -156,6 +201,8 @@ final class HBI_HTML_Bulk_Importer {
         if (!$ok) return new WP_Error('hbi_parse', 'No se pudo analizar el HTML.');
 
         $xp = new DOMXPath($dom);
+
+        // Título
         $title = '';
         $titles = $xp->query('//title');
         if ($titles && $titles->length) $title = trim($titles->item(0)->textContent);
@@ -164,6 +211,15 @@ final class HBI_HTML_Bulk_Importer {
             if ($h1 && $h1->length) $title = trim($h1->item(0)->textContent);
         }
 
+        // Meta description y canonical (del head)
+        $desc = '';
+        $n = $xp->query('//meta[translate(@name,"DESCRIPTION","description")="description"]/@content');
+        if ($n && $n->length) $desc = trim($n->item(0)->nodeValue);
+        $canon = '';
+        $n = $xp->query('//link[translate(@rel,"CANONICAL","canonical")="canonical"]/@href');
+        if ($n && $n->length) $canon = trim($n->item(0)->nodeValue);
+
+        // CSS
         $css = array();
         $nodes = $xp->query('//style');
         if ($nodes) {
@@ -172,6 +228,7 @@ final class HBI_HTML_Bulk_Importer {
             foreach ($remove as $node) $node->parentNode->removeChild($node);
         }
 
+        // JS
         $js = array();
         $nodes = $xp->query('//script');
         if ($nodes) {
@@ -182,13 +239,27 @@ final class HBI_HTML_Bulk_Importer {
 
         $body = $dom->getElementsByTagName('body')->item(0);
         if (!$body) return new WP_Error('hbi_body', 'El HTML no contiene body.');
+
+        // Quitar primer h1 (opcional) para evitar título duplicado
+        if ((int) get_option(self::OPT_H1, 0) === 1) {
+            $h1s = $body->getElementsByTagName('h1');
+            if ($h1s->length) {
+                $h = $h1s->item(0);
+                $h->parentNode->removeChild($h);
+            }
+        }
+
         $content = '';
         foreach ($body->childNodes as $child) $content .= $dom->saveHTML($child);
         $content = preg_replace('/^\s*<\?xml[^>]+\?>/i', '', $content);
         $title = sanitize_text_field(html_entity_decode($title, ENT_QUOTES | ENT_HTML5, 'UTF-8'));
         if (!$title) $title = 'Imported HTML';
+        $desc = sanitize_text_field(html_entity_decode($desc, ENT_QUOTES | ENT_HTML5, 'UTF-8'));
 
-        return array('title'=>$title, 'content'=>trim($content), 'css'=>implode("\n\n",$css), 'js'=>implode("\n\n",$js), 'hash'=>hash('sha256',$raw));
+        return array(
+            'title'=>$title, 'content'=>trim($content), 'css'=>implode("\n\n",$css), 'js'=>implode("\n\n",$js),
+            'desc'=>$desc, 'canonical'=>esc_url_raw($canon), 'hash'=>hash('sha256',$raw)
+        );
     }
 
     public function scan() {
@@ -198,6 +269,7 @@ final class HBI_HTML_Bulk_Importer {
         if (is_wp_error($root)) wp_die(esc_html($root->get_error_message()));
 
         $out = array();
+        $seen = array();
         $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS));
         foreach ($it as $fi) {
             if (!$fi->isFile() || strtolower($fi->getFilename()) !== 'index.html') continue;
@@ -205,32 +277,42 @@ final class HBI_HTML_Bulk_Importer {
             if (!$real || strpos($real, trailingslashit($root)) !== 0) continue;
             $relative = ltrim(str_replace('\\','/',substr($real,strlen($root))),'/');
             $p = explode('/',$relative);
-            if (count($p)!==4 || strtolower($p[3])!=='index.html') continue;
-            $cat = sanitize_title($p[1]); $slug = sanitize_title($p[2]);
+            $n = count($p);
+            // Acepta categoria/slug/index.html (3) o lote/categoria/slug/index.html (4)
+            if ($n < 3 || $n > 4) continue;
+            $cat = sanitize_title($p[$n-3]);
+            $slug = sanitize_title($p[$n-2]);
             if (!$cat || !$slug) continue;
+            $key = $cat . '/' . $slug;
+
             $parsed = $this->parse($real);
-            $existing = $this->find_source($relative);
+            $existing = $this->find_source($key);
             $hash = is_wp_error($parsed) ? '' : $parsed['hash'];
             $oldhash = $existing ? get_post_meta($existing,self::META_HASH,true) : '';
+
+            $error = is_wp_error($parsed) ? $parsed->get_error_message() : '';
+            if (!$error && isset($seen[$key])) $error = 'Duplicado: ya aparece en ' . $seen[$key];
+            if (!isset($seen[$key])) $seen[$key] = $relative;
+
             $out[] = array(
-                'absolute'=>$real, 'relative'=>$relative, 'category'=>$cat, 'tool_slug'=>$slug,
+                'absolute'=>$real, 'relative'=>$relative, 'key'=>$key, 'category'=>$cat, 'tool_slug'=>$slug,
                 'title'=>is_wp_error($parsed) ? ucwords(str_replace('-',' ',$slug)) : $parsed['title'],
                 'size'=>(int)$fi->getSize(), 'existing_id'=>$existing,
                 'changed'=>($existing && $oldhash && $hash && !hash_equals($oldhash,$hash)),
-                'error'=>is_wp_error($parsed) ? $parsed->get_error_message() : ''
+                'error'=>$error
             );
         }
-        usort($out,function($a,$b){return strcmp($a['relative'],$b['relative']);});
+        usort($out,function($a,$b){return strcmp($a['key'],$b['key']);});
         set_transient($this->key('scan'),$out,HOUR_IN_SECONDS);
         delete_transient($this->key('queue'));
         $this->redirect('Escaneo terminado. Archivos detectados: '.count($out));
     }
 
-    private function find_source($relative) {
+    private function find_source($key) {
         $q = new WP_Query(array(
             'post_type'=>'post','post_status'=>array('publish','draft','pending','private','future'),
             'posts_per_page'=>1,'fields'=>'ids','no_found_rows'=>true,
-            'meta_key'=>self::META_SOURCE,'meta_value'=>$relative
+            'meta_key'=>self::META_SOURCE,'meta_value'=>$key
         ));
         return !empty($q->posts[0]) ? (int)$q->posts[0] : 0;
     }
@@ -248,33 +330,50 @@ final class HBI_HTML_Bulk_Importer {
     }
 
     private function import_one($item) {
-        if ($item['error']) return array('file'=>$item['relative'],'status'=>'Error','message'=>$item['error']);
+        $label = $item['relative'];
+        if ($item['error']) return array('file'=>$label,'status'=>'Error','message'=>$item['error']);
         $root = $this->root();
-        if (is_wp_error($root)) return array('file'=>$item['relative'],'status'=>'Error','message'=>$root->get_error_message());
+        if (is_wp_error($root)) return array('file'=>$label,'status'=>'Error','message'=>$root->get_error_message());
         $file = realpath($item['absolute']);
-        if (!$file || strpos($file,trailingslashit($root))!==0 || !is_file($file)) return array('file'=>$item['relative'],'status'=>'Error','message'=>'Archivo no encontrado o fuera de la carpeta permitida.');
-        $existing = $this->find_source($item['relative']);
-        if ($existing) return array('file'=>$item['relative'],'status'=>'Omitido','message'=>'Ya existe como entrada #'.$existing.'. No se sobrescribió.');
+        if (!$file || strpos($file,trailingslashit($root))!==0 || !is_file($file)) return array('file'=>$label,'status'=>'Error','message'=>'Archivo no encontrado o fuera de la carpeta permitida.');
+        $existing = $this->find_source($item['key']);
+        if ($existing) return array('file'=>$label,'status'=>'Omitido','message'=>'Ya existe como entrada #'.$existing.'. No se sobrescribió.');
 
         $data = $this->parse($file);
-        if (is_wp_error($data)) return array('file'=>$item['relative'],'status'=>'Error','message'=>$data->get_error_message());
+        if (is_wp_error($data)) return array('file'=>$label,'status'=>'Error','message'=>$data->get_error_message());
         $cat_id = $this->category_id($item['category']);
-        if (is_wp_error($cat_id)) return array('file'=>$item['relative'],'status'=>'Error','message'=>$cat_id->get_error_message());
+        if (is_wp_error($cat_id)) return array('file'=>$label,'status'=>'Error','message'=>$cat_id->get_error_message());
+
+        // Bloque HTML personalizado: evita wpautop / wptexturize
+        $content = "<!-- wp:html -->\n<div class=\"hbi-tool\">\n" . $data['content'] . "\n</div>\n<!-- /wp:html -->";
+
+        $meta = array(
+            self::META_SOURCE=>$item['key'], self::META_HASH=>$data['hash'],
+            self::META_CSS=>$data['css'], self::META_JS=>$data['js'],
+            self::META_DESC=>$data['desc'], self::META_CANON=>$data['canonical']
+        );
+        if ($data['desc'] !== '') {
+            $meta['_yoast_wpseo_metadesc'] = $data['desc'];   // Yoast SEO
+            $meta['rank_math_description'] = $data['desc'];   // Rank Math
+        }
 
         $post = array(
-            'post_title'=>$data['title'],'post_name'=>$item['tool_slug'],'post_content'=>$data['content'],
+            'post_title'=>$data['title'],'post_name'=>$item['tool_slug'],'post_content'=>$content,
+            'post_excerpt'=>$data['desc'],
             'post_status'=>'publish','post_type'=>'post','post_category'=>array((int)$cat_id),
-            'meta_input'=>array(
-                self::META_SOURCE=>$item['relative'], self::META_HASH=>$data['hash'],
-                self::META_CSS=>$data['css'], self::META_JS=>$data['js']
-            )
+            'meta_input'=>$meta
         );
         $id = wp_insert_post(wp_slash($post),true);
-        if (is_wp_error($id)) return array('file'=>$item['relative'],'status'=>'Error','message'=>$id->get_error_message());
+        if (is_wp_error($id)) return array('file'=>$label,'status'=>'Error','message'=>$id->get_error_message());
+
         $actual = get_post_field('post_name',$id);
+        $link = get_permalink($id);
         $msg = 'Entrada #'.$id.' creada. ';
-        $msg .= ($actual===$item['tool_slug']) ? 'URL: '.get_permalink($id) : 'Aviso: slug ajustado por WordPress a '.$actual.' por conflicto.';
-        return array('file'=>$item['relative'],'status'=>'Importado','message'=>$msg);
+        $msg .= ($actual===$item['tool_slug']) ? 'URL: '.$link : 'Aviso: slug ajustado por WordPress a '.$actual.' por conflicto. URL: '.$link;
+        if ($data['canonical'] && untrailingslashit($data['canonical']) !== untrailingslashit($link)) {
+            $msg .= ' | AVISO canonical: el HTML decía '.$data['canonical'].' pero WordPress publicó '.$link.' (revisa permalinks).';
+        }
+        return array('file'=>$label,'status'=>'Importado','message'=>$msg);
     }
 
     public function import() {
@@ -298,24 +397,37 @@ final class HBI_HTML_Bulk_Importer {
         $this->redirect('Lote procesado: '.count($results).' archivo(s). Pendientes: '.count($queue));
     }
 
-    public function output_css() {
-        if (!is_singular('post')) return;
+    private function is_hbi_post() {
+        if (!is_singular('post')) return 0;
         $id = get_queried_object_id();
-        if (!$id || !get_post_meta($id,self::META_SOURCE,true)) return;
+        return ($id && get_post_meta($id,self::META_SOURCE,true)) ? (int)$id : 0;
+    }
+
+    public function output_meta() {
+        $id = $this->is_hbi_post();
+        if (!$id) return;
+        // Si hay un plugin SEO activo, él se encarga de la meta description
+        if (defined('WPSEO_VERSION') || class_exists('RankMath') || defined('AIOSEO_VERSION') || defined('SEOPRESS_VERSION')) return;
+        $desc = get_post_meta($id,self::META_DESC,true);
+        if ($desc !== '') echo "\n<meta name=\"description\" content=\"".esc_attr($desc)."\">\n";
+    }
+
+    public function output_css() {
+        $id = $this->is_hbi_post();
+        if (!$id) return;
         $css = get_post_meta($id,self::META_CSS,true);
-        if ($css !== '') echo "\n<style id=\"hbi-css-".(int)$id."\">\n".$css."\n</style>\n";
+        if ($css !== '') echo "\n<style id=\"hbi-css-".$id."\">\n".$css."\n</style>\n";
     }
 
     public function output_js() {
-        if (!is_singular('post')) return;
-        $id = get_queried_object_id();
-        if (!$id || !get_post_meta($id,self::META_SOURCE,true)) return;
+        $id = $this->is_hbi_post();
+        if (!$id) return;
         $js = get_post_meta($id,self::META_JS,true);
-        if ($js !== '') echo "\n<!-- HTML Bulk Importer scripts for post ".(int)$id." -->\n".$js."\n";
+        if ($js !== '') echo "\n<!-- HTML Bulk Importer scripts for post ".$id." -->\n".$js."\n";
     }
 
     private function redirect($message) {
-        wp_safe_redirect(add_query_arg(array('page'=>'html-bulk-importer','hbi_msg'=>rawurlencode($message)),admin_url('admin.php')));
+        wp_safe_redirect(add_query_arg(array('page'=>'html-bulk-importer','hbi_msg'=>$message),admin_url('admin.php')));
         exit;
     }
 }

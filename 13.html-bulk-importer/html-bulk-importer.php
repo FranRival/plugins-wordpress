@@ -2,7 +2,7 @@
 /**
  * Plugin Name: HTML Bulk Importer
  * Description: Importa herramientas HTML autocontenidas como entradas nativas de WordPress.
- * Version: 1.1.0
+ * Version: 4.0
  * Requires at least: 6.0
  * Requires PHP: 7.4
  */
@@ -23,6 +23,7 @@ final class HBI_HTML_Bulk_Importer {
         add_action('admin_menu', array($this, 'menu'));
         add_action('admin_post_hbi_save', array($this, 'save'));
         add_action('admin_post_hbi_mkdir', array($this, 'mkdir_action'));
+        add_action('admin_post_hbi_upload', array($this, 'upload_zip'));
         add_action('admin_post_hbi_scan', array($this, 'scan'));
         add_action('admin_post_hbi_import', array($this, 'import'));
         add_action('wp_head', array($this, 'output_meta'), 1);
@@ -72,7 +73,7 @@ final class HBI_HTML_Bulk_Importer {
         <h1>HTML Bulk Importer</h1>
         <p><strong>Este plugin no sube archivos desde tu computadora.</strong> Lee carpetas que ya estén dentro de tu hosting y las convierte en entradas de WordPress.</p>
         <ol>
-            <li>Sube tus carpetas al hosting (con el Administrador de archivos o FTP) a la carpeta indicada en el paso 1.</li>
+            <li>Sube tus carpetas al hosting: lo más fácil es comprimirlas en un ZIP y usar el cuadro "Subir un ZIP" de abajo (también puedes usar el Administrador de archivos o FTP).</li>
             <li>Pulsa <em>Escanear archivos</em> (paso 2) para ver qué encontró.</li>
             <li>Marca las herramientas y pulsa <em>Importar seleccionados</em> (paso 3).</li>
         </ol>
@@ -107,6 +108,14 @@ final class HBI_HTML_Bulk_Importer {
             <?php submit_button('Crear esta carpeta en el servidor', 'secondary'); ?>
         </form>
         <?php endif; ?>
+
+        <hr><h2>Subir un ZIP desde tu computadora</h2>
+        <form method="post" enctype="multipart/form-data" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+            <?php wp_nonce_field('hbi_upload'); ?><input type="hidden" name="action" value="hbi_upload">
+            <p class="description">Comprime en ZIP la carpeta del lote (por ejemplo <code>production-batch-01</code>) y súbela aquí. El plugin la descomprime en la carpeta del paso 1 y solo conserva los <code>index.html</code>. Máximo permitido por tu hosting: <strong><?php echo esc_html(size_format(wp_max_upload_size())); ?></strong>.</p>
+            <input type="file" name="zipfile" accept=".zip" required>
+            <?php submit_button('Subir y descomprimir ZIP', 'secondary'); ?>
+        </form>
 
         <hr><h2>2. Escanear</h2>
         <p class="description">Busca los <code>index.html</code> dentro de la carpeta anterior. No importa nada todavía: solo te muestra la lista.</p>
@@ -171,6 +180,73 @@ final class HBI_HTML_Bulk_Importer {
         update_option(self::OPT_DIR, untrailingslashit($dir), false);
         update_option(self::OPT_H1, !empty($_POST['strip_h1']) ? 1 : 0, false);
         $this->redirect('Configuración guardada.');
+    }
+
+    public function upload_zip() {
+        if (!current_user_can('manage_options')) wp_die('No autorizado');
+        check_admin_referer('hbi_upload');
+
+        if (!class_exists('ZipArchive')) $this->redirect('Error: la extensión PHP ZipArchive no está habilitada en el hosting.');
+        $root = $this->root();
+        if (is_wp_error($root)) $this->redirect('Error: ' . $root->get_error_message());
+
+        if (empty($_FILES['zipfile']) || !isset($_FILES['zipfile']['error']) || $_FILES['zipfile']['error'] !== UPLOAD_ERR_OK) {
+            $this->redirect('Error al subir el archivo. Puede superar el límite de subida del hosting (upload_max_filesize).');
+        }
+        $name = isset($_FILES['zipfile']['name']) ? sanitize_file_name(wp_unslash($_FILES['zipfile']['name'])) : '';
+        $tmp = isset($_FILES['zipfile']['tmp_name']) ? $_FILES['zipfile']['tmp_name'] : '';
+        if (strtolower(pathinfo($name, PATHINFO_EXTENSION)) !== 'zip' || !$tmp || !is_uploaded_file($tmp)) {
+            $this->redirect('El archivo debe ser un .zip');
+        }
+
+        $zip = new ZipArchive();
+        if ($zip->open($tmp) !== true) $this->redirect('No se pudo abrir el ZIP. ¿Está dañado?');
+
+        $max_files = 2000;
+        $max_each = 10 * 1024 * 1024;
+        $max_total = 50 * 1024 * 1024;
+        if ($zip->numFiles > 20000) { $zip->close(); $this->redirect('El ZIP tiene demasiados archivos.'); }
+
+        $extracted = 0; $ignored = 0; $total = 0;
+        for ($i = 0; $i < $zip->numFiles; $i++) {
+            $stat = $zip->statIndex($i);
+            if (!$stat) continue;
+            $entry = str_replace('\\', '/', $stat['name']);
+            if (substr($entry, -1) === '/') continue; // carpeta
+
+            // Solo se extraen archivos index.html con estructura válida
+            $parts = array_values(array_filter(explode('/', $entry), 'strlen'));
+            $n = count($parts);
+            $bad = false;
+            foreach ($parts as $seg) {
+                if ($seg === '.' || $seg === '..' || strpos($seg, "\0") !== false || strpos($seg, ':') !== false) { $bad = true; break; }
+            }
+            if ($bad || $parts[0] === '__MACOSX' || strtolower($parts[$n-1]) !== 'index.html' || $n < 3 || $n > 4) { $ignored++; continue; }
+            if ($stat['size'] > $max_each) { $ignored++; continue; }
+            if ($extracted >= $max_files) { $ignored++; continue; }
+            $total += $stat['size'];
+            if ($total > $max_total) { $zip->close(); $this->redirect('El contenido del ZIP supera 50 MB descomprimido. Súbelo en partes.'); }
+
+            // Normalizar nombres de carpeta como slugs para evitar caracteres raros
+            $clean = array();
+            for ($k = 0; $k < $n - 1; $k++) $clean[] = sanitize_title($parts[$k]);
+            if (in_array('', $clean, true)) { $ignored++; continue; }
+            $clean[] = 'index.html';
+            $rel = implode('/', $clean);
+            $target = $root . '/' . $rel;
+
+            $data = $zip->getFromIndex($i);
+            if ($data === false) { $ignored++; continue; }
+            if (!wp_mkdir_p(dirname($target))) { $ignored++; continue; }
+            if (file_put_contents($target, $data) === false) { $ignored++; continue; }
+            $extracted++;
+        }
+        $zip->close();
+
+        if ($extracted === 0) {
+            $this->redirect('No se extrajo ningún index.html. Revisa que el ZIP tenga la estructura categoría/slug/index.html (o lote/categoría/slug/index.html). Ignorados: ' . $ignored);
+        }
+        $this->redirect('ZIP procesado. index.html extraídos: ' . $extracted . '. Ignorados: ' . $ignored . '. Ahora pulsa "Escanear archivos".');
     }
 
     public function mkdir_action() {
